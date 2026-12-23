@@ -1,0 +1,107 @@
+rules_version = '2';
+
+// CampusFind – Cloud Firestore security rules.
+// Publish these in Firebase Console → Firestore Database → Rules
+// (or run: firebase deploy --only firestore:rules)
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------------------------------------------------------------- helpers
+    function isAdmin() {
+      return request.auth != null
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function str(v, minLen, maxLen) {
+      return v is string && v.size() >= minLen && v.size() <= maxLen;
+    }
+
+    function categories() {
+      return ['Electronics', 'Documents', 'Bags', 'Other'];
+    }
+
+    function locations() {
+      return ['Library', 'Cafeteria', 'CS Department', 'Sports Ground', 'Hostel', 'Admin Block', 'Main Gate'];
+    }
+
+    // ------------------------------------------------------- administrators
+    // Create admins/{uid} documents by hand in the Firebase console.
+    match /admins/{uid} {
+      allow get: if request.auth != null && request.auth.uid == uid;
+      allow list, write: if false;
+    }
+
+    // ------------------------------------------- counters + recent board
+    match /meta/{doc} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // ---------------------------------------------------------- found items
+    match /items/{itemId} {
+      allow read: if true;
+      allow create, delete: if isAdmin();
+      // Students may only flip "pending" to true, in the same batch that
+      // creates the matching claim.
+      allow update: if isAdmin() || (
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pending'])
+        && resource.data.pending == false
+        && request.resource.data.pending == true
+        && existsAfter(/databases/$(database)/documents/claims/$(itemId))
+      );
+    }
+
+    // ------------------------------------------------- ownership claims
+    // Document id = item id, so one item can only have one pending claim.
+    match /claims/{itemId} {
+      allow create: if isAdmin() || (
+        request.auth != null
+        && request.resource.data.keys().hasOnly(['itemId', 'name', 'studentId', 'contact', 'createdAt'])
+        && request.resource.data.keys().hasAll(['itemId', 'name', 'studentId', 'contact', 'createdAt'])
+        && request.resource.data.itemId is int
+        && string(request.resource.data.itemId) == itemId
+        && str(request.resource.data.name, 1, 80)
+        && str(request.resource.data.studentId, 1, 40)
+        && str(request.resource.data.contact, 0, 120)
+        && request.resource.data.createdAt == request.time
+        && exists(/databases/$(database)/documents/items/$(itemId))
+        && get(/databases/$(database)/documents/items/$(itemId)).data.pending == false
+        && getAfter(/databases/$(database)/documents/items/$(itemId)).data.pending == true
+      );
+      allow read, update, delete: if isAdmin();
+    }
+
+    // ------------------------------------------------ handover history
+    match /history/{entryId} {
+      allow read, write: if isAdmin();
+    }
+
+    // -------------------------------------------- lost-item reports (NEW)
+    match /lostReports/{reportId} {
+      // A student who has the (random, unguessable) reference code can check it.
+      allow get: if true;
+      // Only admins can browse the full list.
+      allow list: if isAdmin();
+      allow create: if isAdmin() || (
+        request.auth != null
+        && request.resource.data.type in ['lost', 'found']
+        && request.resource.data.keys().hasOnly(['type', 'itemName', 'category', 'location', 'dateLost', 'description',
+          'reporterName', 'studentId', 'contact', 'status', 'adminNote', 'matchedItemId', 'createdAt'])
+        && str(request.resource.data.itemName, 1, 80)
+        && request.resource.data.category in categories()
+        && (request.resource.data.location in locations() || request.resource.data.location == 'Not sure')
+        && str(request.resource.data.dateLost, 10, 10)
+        && str(request.resource.data.description, 5, 300)
+        && str(request.resource.data.reporterName, 1, 80)
+        && str(request.resource.data.studentId, 1, 40)
+        && str(request.resource.data.contact, 5, 120)
+        && request.resource.data.status == 'open'
+        && request.resource.data.adminNote == ''
+        && request.resource.data.matchedItemId == null
+        && request.resource.data.createdAt == request.time
+      );
+      allow update, delete: if isAdmin();
+    }
+  }
+}
